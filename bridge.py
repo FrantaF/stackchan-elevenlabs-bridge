@@ -25,7 +25,9 @@ ELEVENLABS_AGENT_ID = os.environ["ELEVENLABS_AGENT_ID"]
 ELEVENLABS_SECONDARY_AGENT_ID = os.getenv("ELEVENLABS_SECONDARY_AGENT_ID", "")
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
-PUBLIC_HOST = os.getenv("PUBLIC_HOST", "192.168.1.117")
+PUBLIC_HOST = os.getenv("PUBLIC_HOST", "")
+if not PUBLIC_HOST:
+    raise SystemExit("PUBLIC_HOST is not set: put this computer's LAN IP in .env (the robot connects to it)")
 IDLE_TIMEOUT_SEC = float(os.getenv("IDLE_TIMEOUT_SEC", "60"))
 COOLDOWN_SEC = float(os.getenv("RECONNECT_COOLDOWN_SEC", "15"))
 SPEECH_RMS_THRESHOLD = float(os.getenv("SPEECH_RMS_THRESHOLD", "300.0"))

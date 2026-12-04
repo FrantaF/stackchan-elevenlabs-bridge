@@ -109,7 +109,7 @@ def main() -> None:
     patched = patch_app_image(flash[offset : offset + size], target_url, block_m5_cloud=not args.keep_m5_cloud)
     args.out.write_bytes(patched)
     print(f"\nWrote {args.out} ({len(patched)} bytes).")
-    print(f"Flash with:\n  esptool.py --chip esp32s3 write_flash {offset:#x} {args.out}")
+    print(f"Flash with:\n  python3 scripts/flash_firmware.py --image {args.out} --slot {slot}")
     print(f"Verify after boot that bridge.py logs: running_slot={slot}")
 
 

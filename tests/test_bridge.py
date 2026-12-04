@@ -9,6 +9,7 @@ import numpy as np
 
 os.environ.setdefault("ELEVENLABS_API_KEY", "test-key")
 os.environ.setdefault("ELEVENLABS_AGENT_ID", "test-agent")
+os.environ.setdefault("PUBLIC_HOST", "127.0.0.1")
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 import bridge

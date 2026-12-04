@@ -1,6 +1,6 @@
 # StackChan × ElevenLabs Agents Bridge
 
-An open-source, low-latency protocol bridge connecting an **M5Stack StackChan** desktop robot (tested on firmware **1.6.2**) to **ElevenLabs Agents (powered by Claude)** over a local network—with zero external cloud dependencies on the robot.
+An open-source, low-latency protocol bridge connecting an **M5Stack StackChan** desktop robot (tested on firmware **1.6.2**) to **ElevenLabs Agents (powered by Claude)** over a local network. The robot only talks to your local bridge.
 
 > **Disclaimer:** This project is an independent open-source integration and is not affiliated with, endorsed by, or sponsored by M5Stack Technology Co., Ltd. or ElevenLabs Inc. Flashing or modifying device firmware is performed at your own risk; always create and verify a full flash backup first.
 
@@ -52,10 +52,10 @@ python3 scripts/patch_firmware.py \
 ```
 
 ### Step C: Validate & Flash the Patched Slot
-`scripts/flash_firmware.py` verifies the ESP32-S3 XOR checksum and SHA-256 hash before flashing to the slot printed in Step B (`ota_1` or `ota_0`):
+`scripts/flash_firmware.py` verifies the ESP32-S3 XOR checksum and SHA-256 hash before flashing. Run the exact command Step B printed, which uses the slot it detected (`ota_0` or `ota_1`):
 
 ```bash
-python3 scripts/flash_firmware.py --image patched_ota.bin --slot ota_1
+python3 scripts/flash_firmware.py --image patched_ota.bin --slot <SLOT>
 ```
 
 Disconnect the CoreS3 USB-C cable after flashing so the head servos move freely. When StackChan connects to your bridge, confirm in the bridge log that `[OTA] POST ... (fw=1.6.2, running_slot=...)` matches the slot you flashed.
@@ -84,6 +84,10 @@ See **[docs/elevenlabs-setup.md](docs/elevenlabs-setup.md)** for full step-by-st
    - `set_head_angles` (`yaw`: `-45..45`, `pitch`: `0..60`, `speed`: `100..500`)
    - `set_led_color` (`red`: `0..168`, `green`: `0..168`, `blue`: `0..168`)
 5. **System Prompt Tag Rule:** Instruct the agent to prefix every reply with one tag from `[neutral]`, `[happy]`, `[laughing]`, `[sad]`, `[crying]`, `[angry]`, `[doubtful]`, `[sleepy]`, `[Zzz]`.
+
+## Known Limitations
+
+No voice barge-in (touch the screen to interrupt), cloud inference, one robot per bridge, and tested on firmware 1.6.2 only. Details in **[docs/architecture.md](docs/architecture.md#known-limitations)**.
 
 ## Running Tests
 
