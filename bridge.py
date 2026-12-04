@@ -1,11 +1,14 @@
 from __future__ import annotations
+
 import asyncio
 import base64
 import json
 import os
 import re
 import time
+from dataclasses import dataclass
 from fractions import Fraction
+from typing import Any
 
 import av
 import httpx
@@ -19,45 +22,88 @@ load_dotenv()
 
 ELEVENLABS_API_KEY = os.environ["ELEVENLABS_API_KEY"]
 ELEVENLABS_AGENT_ID = os.environ["ELEVENLABS_AGENT_ID"]
-HOST = os.getenv("HOST", "0.0.0")
+ELEVENLABS_SECONDARY_AGENT_ID = os.getenv("ELEVENLABS_SECONDARY_AGENT_ID", "")
+HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
 PUBLIC_HOST = os.getenv("PUBLIC_HOST", "192.168.1.117")
 IDLE_TIMEOUT_SEC = float(os.getenv("IDLE_TIMEOUT_SEC", "60"))
+COOLDOWN_SEC = float(os.getenv("RECONNECT_COOLDOWN_SEC", "15"))
+SPEECH_RMS_THRESHOLD = float(os.getenv("SPEECH_RMS_THRESHOLD", "300.0"))
 
 VALID_EMOTIONS = {"happy", "laughing", "angry", "sad", "crying", "Zzz", "sleepy", "doubtful", "neutral"}
 EMOTION_CANONICAL = {e.lower(): e for e in VALID_EMOTIONS}
 TAG_RE = re.compile(r"\[([a-zA-Z0-9_-]+)\]")
-
 
 ALLOWED_MCP_TOOLS = {
     "self.robot.set_head_angles",
     "self.robot.get_head_angles",
     "self.robot.set_led_color",
 }
+
 PERSONA_COLORS = {
     "primary": (0, 140, 168),
     "secondary": (168, 50, 140),
 }
+
+app = FastAPI()
+_session_lock = asyncio.Lock()
+_last_el_attempt: float = 0.0
+_last_el_failed: bool = False
+
+
 def clamp(val: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, int(val)))
 
 
+def pcm_rms(pcm_bytes: bytes) -> float:
+    if len(pcm_bytes) < 2:
+        return 0.0
+    samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float64)
+    return float(np.sqrt(np.mean(samples * samples)))
+
+
+def extract_emotion_and_clean_text(text: str) -> tuple[str | None, str]:
+    emotion = None
+    for match in TAG_RE.finditer(text):
+        key = match.group(1).lower()
+        if key in EMOTION_CANONICAL and emotion is None:
+            emotion = EMOTION_CANONICAL[key]
+    cleaned = TAG_RE.sub("", text)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return emotion, cleaned
+
+
+@dataclass
+class SessionState:
+    tts_speaking: bool = False
+    drop_current_turn_audio: bool = False
+    active_persona: str = "primary"
+    last_activity: float = 0.0
+
+
 class SessionMetrics:
-    def __init__(self) -> None:
+    def __init__(self, speech_rms_threshold: float = SPEECH_RMS_THRESHOLD) -> None:
+        self.speech_rms_threshold = speech_rms_threshold
+        self.voice_to_voice_ms: list[float] = []
         self.uplink_transcode_ms: list[float] = []
         self.downlink_transcode_ms: list[float] = []
-        self.turn_ttfa_ms: list[float] = []
         self.mcp_rtt_ms: list[float] = []
-        self._last_user_transcript_at: float | None = None
+        self.uplink_rms_values: list[float] = []
+        self._last_speech_opus_at: float | None = None
+        self._awaiting_first_downlink: bool = False
 
-    def mark_user_transcript(self) -> None:
-        self._last_user_transcript_at = time.perf_counter()
+    def observe_uplink_frame(self, pcm_bytes: bytes) -> None:
+        rms = pcm_rms(pcm_bytes)
+        self.uplink_rms_values.append(rms)
+        if rms >= self.speech_rms_threshold:
+            self._last_speech_opus_at = time.perf_counter()
+            self._awaiting_first_downlink = True
 
-    def mark_first_agent_audio(self) -> None:
-        if self._last_user_transcript_at is not None:
-            dt_ms = (time.perf_counter() - self._last_user_transcript_at) * 1000.0
-            self.turn_ttfa_ms.append(dt_ms)
-            self._last_user_transcript_at = None
+    def mark_first_downlink_tx(self) -> None:
+        if self._awaiting_first_downlink and self._last_speech_opus_at is not None:
+            dt_ms = (time.perf_counter() - self._last_speech_opus_at) * 1000.0
+            self.voice_to_voice_ms.append(dt_ms)
+            self._awaiting_first_downlink = False
 
     @staticmethod
     def _stats(values: list[float]) -> str:
@@ -70,28 +116,14 @@ class SessionMetrics:
 
     def print_summary(self) -> None:
         print("\n=== SESSION LATENCY SUMMARY ===")
+        print(f"  Voice-to-Voice     : {self._stats(self.voice_to_voice_ms)}")
         print(f"  Uplink Opus->PCM   : {self._stats(self.uplink_transcode_ms)}")
-        print(f"  Turn TTFA (EL->RX) : {self._stats(self.turn_ttfa_ms)}")
         print(f"  Downlink PCM->Opus : {self._stats(self.downlink_transcode_ms)}")
         print(f"  Robot MCP RTT      : {self._stats(self.mcp_rtt_ms)}")
+        if self.uplink_rms_values:
+            arr = np.array(self.uplink_rms_values, dtype=np.float64)
+            print(f"  Uplink RMS (p10/p90): {np.percentile(arr, 10):.1f} / {np.percentile(arr, 90):.1f} (thresh={self.speech_rms_threshold:.0f})")
         print("===============================\n")
-
-app = FastAPI()
-_session_lock = asyncio.Lock()
-_last_el_attempt: float = 0.0
-_last_el_failed: bool = False
-COOLDOWN_SEC = float(os.getenv("RECONNECT_COOLDOWN_SEC", "15"))
-
-
-def extract_emotion_and_clean_text(text: str) -> tuple[str | None, str]:
-    emotion = None
-    for match in TAG_RE.finditer(text):
-        key = match.group(1).lower()
-        if key in EMOTION_CANONICAL and emotion is None:
-            emotion = EMOTION_CANONICAL[key]
-    cleaned = TAG_RE.sub("", text)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
-    return emotion, cleaned
 
 
 class AudioTranscoder:
@@ -169,7 +201,7 @@ class AudioTranscoder:
 
 
 async def get_elevenlabs_signed_url() -> str:
-    url = "https://" + "api." + "elevenlabs.io/v1/convai/conversation/get-signed-url"
+    url = "https://" + "api.elevenlabs.io/v1/convai/conversation/get-signed-url"
     headers = {"xi-api-key": ELEVENLABS_API_KEY}
     params = {"agent_id": ELEVENLABS_AGENT_ID}
     async with httpx.AsyncClient(timeout=10.0) as client:
@@ -181,7 +213,17 @@ async def get_elevenlabs_signed_url() -> str:
 
 @app.api_route("/ota/", methods=["GET", "POST"])
 async def ota(request: Request):
-    print(f"[OTA] {request.method} from {request.client.host}")
+    running_slot = "unknown"
+    fw_ver = "unknown"
+    body = await request.body()
+    if body:
+        try:
+            manifest = json.loads(body.decode("utf-8"))
+            running_slot = manifest.get("ota", {}).get("label", "unknown")
+            fw_ver = manifest.get("application", {}).get("version", "unknown")
+        except Exception:
+            pass
+    print(f"[OTA] {request.method} from {request.client.host} (fw={fw_ver}, running_slot={running_slot})")
     return {
         "server_time": {"timestamp": int(time.time() * 1000), "timezone_offset": 0},
         "websocket": {"url": f"ws://{PUBLIC_HOST}:{PORT}/ws", "token": "local-dev-token"},
@@ -198,7 +240,7 @@ async def ws_endpoint(robot_ws: WebSocket):
     now = time.monotonic()
     if _last_el_failed and (now - _last_el_attempt) < COOLDOWN_SEC:
         wait_rem = round(COOLDOWN_SEC - (now - _last_el_attempt), 1)
-        print(f"[GUARD] Reconnect cooldown active ({wait_rem}s left) — blocking ElevenLabs call")
+        print(f"[GUARD] Reconnect cooldown active ({wait_rem}s left)")
         await robot_ws.close(code=1013)
         return
 
@@ -207,19 +249,35 @@ async def ws_endpoint(robot_ws: WebSocket):
     el_connected_at = 0.0
     await robot_ws.accept()
     print("[ROBOT] WebSocket connected")
+
     transcoder = AudioTranscoder()
     metrics = SessionMetrics()
+    state = SessionState(last_activity=time.monotonic())
+    outbound_audio: asyncio.Queue[bytes] = asyncio.Queue()
+    stop_event = asyncio.Event()
     mcp_seq = 10
-    mcp_pending: dict[int, asyncio.Future] = {}
-    active_persona = "primary"
+    mcp_pending: dict[int, asyncio.Future[Any]] = {}
+    background_tasks: set[asyncio.Task[Any]] = set()
+    session_id = f"sc-{int(time.time())}"
 
-    async def call_robot_mcp(tool_name: str, arguments: dict) -> str:
+    def spawn_task(coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
+        return task
+
+    def clear_audio_queue() -> None:
+        transcoder.flush_downlink()
+        while not outbound_audio.empty():
+            outbound_audio.get_nowait()
+
+    async def call_robot_mcp(tool_name: str, arguments: dict[str, Any]) -> str:
         nonlocal mcp_seq
         if tool_name not in ALLOWED_MCP_TOOLS:
             raise PermissionError(f"Blocked disallowed MCP tool: {tool_name}")
         mcp_seq += 1
         req_id = mcp_seq
-        fut = asyncio.get_running_loop().create_future()
+        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         mcp_pending[req_id] = fut
         await robot_ws.send_json({
             "session_id": session_id,
@@ -241,14 +299,17 @@ async def ws_endpoint(robot_ws: WebSocket):
             mcp_pending.pop(req_id, None)
 
     async def set_persona_cue(persona_key: str, nod: bool = True) -> None:
-        r, g, b = PERSONA_COLORS.get(persona_key, PERSONA_COLORS["primary"])
-        await call_robot_mcp("self.robot.set_led_color", {"red": r, "green": g, "blue": b})
-        if nod:
-            await call_robot_mcp("self.robot.set_head_angles", {"yaw": 0, "pitch": 22, "speed": 240})
-            await asyncio.sleep(0.28)
-            await call_robot_mcp("self.robot.set_head_angles", {"yaw": 0, "pitch": 0, "speed": 240})
+        try:
+            r, g, b = PERSONA_COLORS.get(persona_key, PERSONA_COLORS["primary"])
+            await call_robot_mcp("self.robot.set_led_color", {"red": r, "green": g, "blue": b})
+            if nod:
+                await call_robot_mcp("self.robot.set_head_angles", {"yaw": 0, "pitch": 22, "speed": 240})
+                await asyncio.sleep(0.28)
+                await call_robot_mcp("self.robot.set_head_angles", {"yaw": 0, "pitch": 0, "speed": 240})
+        except Exception as cue_err:
+            print(f"[MCP WARN] Persona cue failed: {cue_err}")
 
-    async def execute_client_tool(name: str, params: dict) -> str:
+    async def execute_client_tool(name: str, params: dict[str, Any]) -> str:
         if name == "nod_head":
             await call_robot_mcp("self.robot.set_head_angles", {"yaw": 0, "pitch": 24, "speed": 240})
             await asyncio.sleep(0.28)
@@ -267,20 +328,31 @@ async def ws_endpoint(robot_ws: WebSocket):
             res = await call_robot_mcp("self.robot.set_led_color", {"red": r, "green": g, "blue": b})
             return f"Set LED to ({r}, {g}, {b}): {res}"
         return f"Unsupported tool: {name}"
-    outbound_audio: asyncio.Queue[bytes] = asyncio.Queue()
-    tts_speaking = False
-    drop_current_turn_audio = False
-    stop_event = asyncio.Event()
-    last_activity = time.monotonic()
 
-    def clear_audio_queue() -> None:
-        transcoder.flush_downlink()
-        while not outbound_audio.empty():
-            outbound_audio.get_nowait()
+
+    async def handle_client_tool_task(el_ws: Any, call: dict[str, Any]) -> None:
+        call_id = call.get("tool_call_id")
+        tool_name = call.get("tool_name", "")
+        params = call.get("parameters", {})
+        print(f"[TOOL] Executing {tool_name}({params})")
+        try:
+            result_str = await execute_client_tool(tool_name, params)
+            is_error = False
+        except Exception as tool_err:
+            result_str = f"Error: {tool_err}"
+            is_error = True
+        try:
+            await el_ws.send(json.dumps({
+                "type": "client_tool_result",
+                "tool_call_id": call_id,
+                "result": result_str,
+                "is_error": is_error,
+            }))
+        except Exception:
+            pass
 
     try:
         hello_raw = await robot_ws.receive_text()
-        session_id = f"sc-{int(time.time())}"
         print(f"[ROBOT <-] {hello_raw}")
         await robot_ws.send_json({
             "type": "hello",
@@ -289,7 +361,6 @@ async def ws_endpoint(robot_ws: WebSocket):
             "session_id": session_id,
             "audio_params": {"format": "opus", "sample_rate": 24000, "channels": 1, "frame_duration": 60},
         })
-        await robot_ws.send_json({"type": "listen", "state": "start", "mode": "realtime"})
 
         await robot_ws.send_json({
             "session_id": session_id,
@@ -313,31 +384,32 @@ async def ws_endpoint(robot_ws: WebSocket):
             el_connected_at = time.monotonic()
             print("[EL] Connected!")
             await el_ws.send(json.dumps({"type": "conversation_initiation_client_data"}))
-            asyncio.create_task(set_persona_cue("primary", nod=False))
+            spawn_task(set_persona_cue("primary", nod=False))
 
             async def idle_watchdog() -> None:
                 while not stop_event.is_set():
                     await asyncio.sleep(2.0)
-                    if not tts_speaking and (time.monotonic() - last_activity) > IDLE_TIMEOUT_SEC:
-                        print(f"[SESSION] Idle timeout ({IDLE_TIMEOUT_SEC}s), closing session")
+                    if not state.tts_speaking and (time.monotonic() - state.last_activity) > IDLE_TIMEOUT_SEC:
+                        print(f"[SESSION] Idle timeout ({IDLE_TIMEOUT_SEC}s), closing")
                         stop_event.set()
                         break
 
             async def pacer_task() -> None:
-                nonlocal tts_speaking, last_activity
                 while not stop_event.is_set():
                     try:
                         pkt = await asyncio.wait_for(outbound_audio.get(), timeout=0.25)
                     except asyncio.TimeoutError:
-                        if tts_speaking and outbound_audio.empty():
-                            tts_speaking = False
+                        if state.tts_speaking and outbound_audio.empty():
+                            state.tts_speaking = False
                             await robot_ws.send_json({"type": "tts", "state": "stop"})
                             print("[ROBOT ->] tts stop")
+                            metrics.print_summary()
                         continue
 
-                    last_activity = time.monotonic()
-                    if not tts_speaking:
-                        tts_speaking = True
+                    state.last_activity = time.monotonic()
+                    if not state.tts_speaking:
+                        state.tts_speaking = True
+                        metrics.mark_first_downlink_tx()
                         await robot_ws.send_json({"type": "tts", "state": "start"})
                         print("[ROBOT ->] tts start")
 
@@ -345,29 +417,29 @@ async def ws_endpoint(robot_ws: WebSocket):
                     await asyncio.sleep(0.055)
 
             async def robot_to_el() -> None:
-                nonlocal tts_speaking, last_activity
                 while not stop_event.is_set():
                     msg = await robot_ws.receive()
                     if msg["type"] == "websocket.disconnect":
-                        print("[ROBOT] Client disconnected")
                         break
                     if "bytes" in msg and msg["bytes"]:
                         t0 = time.perf_counter()
                         pcm = transcoder.decode_uplink_opus(msg["bytes"])
                         metrics.uplink_transcode_ms.append((time.perf_counter() - t0) * 1000.0)
                         if pcm:
+                            if not state.tts_speaking:
+                                metrics.observe_uplink_frame(pcm)
                             b64 = base64.b64encode(pcm).decode("ascii")
                             try:
                                 await el_ws.send(json.dumps({"user_audio_chunk": b64}))
                             except websockets.exceptions.ConnectionClosed:
                                 break
                     elif "text" in msg and msg["text"]:
-                        print(f"[ROBOT <-] {msg['text']}")
                         try:
                             payload = json.loads(msg["text"])
                         except json.JSONDecodeError:
                             continue
-                        if payload.get("type") == "mcp":
+                        mtype = payload.get("type")
+                        if mtype == "mcp":
                             rpc = payload.get("payload", {})
                             print(f"[MCP <-] {rpc}")
                             rpc_id = rpc.get("id")
@@ -379,19 +451,19 @@ async def ws_endpoint(robot_ws: WebSocket):
                                     "type": "mcp",
                                     "payload": {"jsonrpc": "2.0", "method": "notifications/initialized"},
                                 })
-                            continue
-                        if payload.get("type") == "abort":
-                            print("[ROBOT <-] Abort received, halting current turn audio")
-                            drop_current_turn_audio = True
+                        elif mtype == "abort":
+                            print("[ROBOT <-] Abort received, halting turn audio")
+                            state.drop_current_turn_audio = True
                             clear_audio_queue()
-                            if tts_speaking:
-                                tts_speaking = False
+                            if state.tts_speaking:
+                                state.tts_speaking = False
                                 await robot_ws.send_json({"type": "tts", "state": "stop"})
-                        elif payload.get("type") == "listen" and payload.get("state") == "start":
-                            drop_current_turn_audio = False
+                        elif mtype == "listen" and payload.get("state") == "start":
+                            state.drop_current_turn_audio = False
+                        else:
+                            print(f"[ROBOT <-] {msg['text']}")
 
             async def el_to_robot() -> None:
-                nonlocal tts_speaking, last_activity
                 async for raw in el_ws:
                     event = json.loads(raw)
                     etype = event.get("type")
@@ -402,38 +474,30 @@ async def ws_endpoint(robot_ws: WebSocket):
                         transcoder.set_elevenlabs_output_format(out_fmt)
                         print(f"[EL <-] Session ready (out={out_fmt})")
 
+                    elif etype in ("agent_transfer", "agent_tool_response") and (
+                        etype == "agent_transfer"
+                        or event.get("agent_tool_response", {}).get("tool_name") == "transfer_to_agent"
+                    ):
+                        transfer = event.get("agent_transfer_event") or event.get("agent_tool_response") or {}
+                        target_id = transfer.get("to_agent_id", "")
+                        if ELEVENLABS_SECONDARY_AGENT_ID and target_id == ELEVENLABS_SECONDARY_AGENT_ID:
+                            state.active_persona = "secondary"
+                        elif target_id == ELEVENLABS_AGENT_ID:
+                            state.active_persona = "primary"
+                        else:
+                            state.active_persona = "secondary" if state.active_persona == "primary" else "primary"
+                        print(f"[HANDOFF] Transferred to {state.active_persona} ({target_id}) -> LED & nod cue")
+                        await robot_ws.send_json({"type": "llm", "emotion": "happy"})
+                        spawn_task(set_persona_cue(state.active_persona, nod=True))
+
                     elif etype == "client_tool_call":
                         call = event.get("client_tool_call", {})
-                        call_id = call.get("tool_call_id")
-                        tool_name = call.get("tool_name", "")
-                        params = call.get("parameters", {})
-                        print(f"[TOOL] Executing {tool_name}({params})")
-                        try:
-                            result_str = await execute_client_tool(tool_name, params)
-                            is_error = False
-                        except Exception as tool_err:
-                            result_str = f"Error: {tool_err}"
-                            is_error = True
-                        await el_ws.send(json.dumps({
-                            "type": "client_tool_result",
-                            "tool_call_id": call_id,
-                            "result": result_str,
-                            "is_error": is_error,
-                        }))
-
-                    elif etype == "agent_transfer":
-                        transfer = event.get("agent_transfer_event", {})
-                        target_id = transfer.get("to_agent_id", "")
-                        active_persona = "secondary" if active_persona == "primary" else "primary"
-                        print(f"[HANDOFF] Transferred to {active_persona} ({target_id}) -> LED & nod cue")
-                        await robot_ws.send_json({"type": "llm", "emotion": "happy"})
-                        asyncio.create_task(set_persona_cue(active_persona, nod=True))
+                        spawn_task(handle_client_tool_task(el_ws, call))
 
                     elif etype == "audio":
-                        if drop_current_turn_audio:
+                        if state.drop_current_turn_audio:
                             continue
-                        last_activity = time.monotonic()
-                        metrics.mark_first_agent_audio()
+                        state.last_activity = time.monotonic()
                         audio_b64 = event.get("audio_event", {}).get("audio_base_64", "")
                         if audio_b64:
                             t0 = time.perf_counter()
@@ -444,19 +508,18 @@ async def ws_endpoint(robot_ws: WebSocket):
                                 await outbound_audio.put(pkt)
 
                     elif etype == "user_transcript":
-                        drop_current_turn_audio = False
+                        state.drop_current_turn_audio = False
                         text = event.get("user_transcription_event", {}).get("user_transcript", "")
                         if text and text.strip() != "...":
-                            last_activity = time.monotonic()
-                            metrics.mark_user_transcript()
+                            state.last_activity = time.monotonic()
                             print(f"[USER] {text}")
                             await robot_ws.send_json({"type": "stt", "text": text})
 
                     elif etype == "agent_response":
-                        drop_current_turn_audio = False
+                        state.drop_current_turn_audio = False
                         raw_text = event.get("agent_response_event", {}).get("agent_response", "")
                         if raw_text:
-                            last_activity = time.monotonic()
+                            state.last_activity = time.monotonic()
                             found_emotions = [
                                 EMOTION_CANONICAL[m.group(1).lower()]
                                 for m in TAG_RE.finditer(raw_text)
@@ -477,32 +540,37 @@ async def ws_endpoint(robot_ws: WebSocket):
                     elif etype == "interruption":
                         print("[EL <-] Interruption (barge-in)")
                         clear_audio_queue()
-                        if tts_speaking:
-                            tts_speaking = False
+                        if state.tts_speaking:
+                            state.tts_speaking = False
                             await robot_ws.send_json({"type": "tts", "state": "stop"})
 
                     elif etype == "ping":
                         ping_id = event.get("ping_event", {}).get("event_id")
                         await el_ws.send(json.dumps({"type": "pong", "event_id": ping_id}))
+
                     else:
                         print(f"[EL EVENT] {etype}: {json.dumps(event)[:240]}")
 
                 print("[EL] Agent ended session")
 
-            tasks = [
-                asyncio.create_task(idle_watchdog()),
-                asyncio.create_task(pacer_task()),
-                asyncio.create_task(robot_to_el()),
-                asyncio.create_task(el_to_robot()),
-            ]
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            stop_event.set()
-            for t in pending:
-                t.cancel()
+            pacer = spawn_task(pacer_task())
+            watchdog = spawn_task(idle_watchdog())
+            rx_robot = spawn_task(robot_to_el())
+            rx_el = spawn_task(el_to_robot())
 
-            # Wait briefly for any final audio frames to drain before closing robot_ws
-            while not outbound_audio.empty():
+            done, pending = await asyncio.wait(
+                [watchdog, rx_robot, rx_el],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            drain_deadline = time.monotonic() + 4.0
+            while not outbound_audio.empty() and time.monotonic() < drain_deadline:
                 await asyncio.sleep(0.05)
+
+            stop_event.set()
+            for t in [*pending, pacer]:
+                t.cancel()
+            clear_audio_queue()
 
     except WebSocketDisconnect:
         print("[ROBOT] Disconnected")

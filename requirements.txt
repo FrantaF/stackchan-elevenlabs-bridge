@@ -5,4 +5,5 @@ httpx>=0.27.0
 av>=13.0.0
 numpy>=1.26.0
 python-dotenv>=1.0.1
+esptool>=4.7.0
 pytest>=8.0.0
