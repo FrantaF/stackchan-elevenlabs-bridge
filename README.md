@@ -25,6 +25,8 @@ An open-source, low-latency protocol bridge connecting an **M5Stack StackChan** 
 
 For how the bridge works internally and why it is built this way, see **[docs/architecture.md](docs/architecture.md)**.
 
+Read the build story: [Devlog #1](docs/devlog/01-building-the-bridge.md)
+
 ## Requirements
 - **Python 3.11+** (tested on macOS Apple Silicon & Ubuntu CI)
 - **M5Stack StackChan** (CoreS3 + servo base, stock firmware `1.6.2`)
