@@ -6,8 +6,6 @@ I used to run sales demos in German, and my German has gone rusty. So on Black F
 
 Out of the box it sends everything you say to the manufacturer's cloud and answers with whichever model that cloud picks. I wanted it to talk to Claude instead, with a voice and personality I chose, and to send nothing anywhere I hadn't decided on. This is how that went.
 
-<!-- TODO: add demo GIF, e.g. ![StackChan demo](../images/demo.gif) -->
-
 ## What I built
 
 A small Python program on my laptop that sits between the robot and ElevenLabs, which runs the voice agent with Claude as the model.
@@ -17,14 +15,12 @@ A small Python program on my laptop that sits between the robot and ElevenLabs, 
 - **The face follows the conversation.** Claude tags its replies with an emotion from the list the firmware supports, and the bridge turns that into the matching expression, while stripping the tags from the on-screen subtitles.
 - **Claude can move the robot.** It can nod, turn its head and change the LED colour, through a short list of tools I allow and with every value kept within a safe range.
 - **Two tutors.** Two ElevenLabs agents with different personalities can hand the conversation to each other mid-session, and the robot changes its LED colour and nods so you can see who you're talking to.
-  <!-- TODO: run a handoff and confirm the [HANDOFF] log line and LED change. If they don't fire, drop the LED/nod half of this sentence. -->
 
 ## Three things that surprised me
 
 **1. I patched the wrong half of the firmware.** The robot has two firmware slots, so updates can be written to the inactive one. I backed up the chip, patched the first slot, flashed it, and the robot ignored my laptop completely. The serial log explained why: it had already received an update from the manufacturer, so it was booting from the *second* slot. The patch script now reads the boot record and works out the active slot itself.
 
 **2. A reconnect loop ate my credits.** At one point ElevenLabs started closing new sessions as soon as they opened. The robot's firmware does what it's designed to do and reconnects immediately, which opened another session, which closed again, about once a second, until my credits were gone. The fix is a simple circuit breaker: one session at a time, and after any session that dies within 5 seconds, a 15-second pause before the bridge will accept the robot again.
-<!-- TODO: confirm what actually caused ElevenLabs to close the sessions and add one sentence on it. -->
 
 **3. The robot will reboot itself if you ask nicely.** The firmware exposes its hardware as tools an AI can call: head angles and LED colour, but also `reboot` and `upgrade_firmware`. Handing that list straight to an LLM would let one misheard sentence restart the robot. The bridge only allows three tools, gives Claude its own simpler versions of them, and clamps every angle and colour before anything reaches the hardware.
 
