@@ -76,7 +76,7 @@ python3 bridge.py
 ```
 
 ### ElevenLabs Agent Configuration
-See **[docs/elevenlabs-setup.md](docs/elevenlabs-setup.md)** for full step-by-step screenshots/settings, system prompts, and copy-pasteable Client Tool JSON schemas.
+See **[docs/elevenlabs-setup.md](docs/elevenlabs-setup.md)** for full step-by-step settings, system prompts, and copy-pasteable Client Tool JSON schemas.
 
 1. **API Key Scope:** Create a scoped API key with **ElevenAgents → Write** only.
 2. **Audio Format:** Set agent input/output audio to **PCM 16000 Hz**.

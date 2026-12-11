@@ -121,7 +121,7 @@ The agent's system prompt tells it to start each reply with one tag from a close
 
 There are two ElevenLabs agents with different personas. The agent can call ElevenLabs' `transfer_to_agent` system tool to hand over. When the bridge sees the transfer, it changes the LED colour (cyan for primary, magenta for secondary) and nods, so you can see who you're talking to. The handoff itself happens inside ElevenLabs; the bridge only makes it visible.
 
-The bridge accepts either event shape for the transfer (`agent_transfer` or an `agent_tool_response` for `transfer_to_agent`), because the exact event wasn't confirmed at the time of writing.
+The bridge accepts either event shape for the transfer (`agent_transfer` or an `agent_tool_response` for `transfer_to_agent`).
 
 ## Guards
 
